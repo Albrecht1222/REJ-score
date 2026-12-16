@@ -1,0 +1,11 @@
+# Direct dependencies for all five experiments on CPU (Python 3.12.10).
+# The default Geomstats backend is NumPy.
+geomstats==2.8.0
+matplotlib==3.11.2
+numpy==2.3.5
+scipy==1.18.1
+threadpoolctl==3.8.0
+
+# Optional CUDA support for the synthetic experiments
+# Install a compatible CUDA build of PyTorch separately.
+# Set GEOMSTATS_BACKEND=pytorch before starting Python and use --device cuda --workers 1.

@@ -1,0 +1,28 @@
+# Raw data and generated experiment results
+/dataset/
+/outputs/
+
+# Local development files
+/tests/
+/docs/
+/AGENTS.md
+/Robust Nonparametric Regression with Metric-Space Valued Output.md
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# Local settings
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
