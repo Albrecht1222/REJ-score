@@ -12,13 +12,16 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import PercentFormatter
 
 from Ablation_Study.syn_s2_common import Row, json_text
+from real_data_baselines import huang
 
 from . import scoring
 from .data import GROUPS, SEED, Dataset, IntArray, Listener
-from .scoring import DIRECTIONS, FULL_REJ, KCDC, METHODS, NO_JACOBIAN
+from .scoring import DIRECTIONS, FULL_REJ, KCDC, METHODS
 
+PRIMARY_GAP_TICK_INTERVALS = 4
 BOOTSTRAP_REPS = 10_000
 CI_QUANTILES = (.025, .975)
+METHOD_COLORS = {FULL_REJ: "#176852", KCDC: "#32618D", huang.CV_LIKELIHOOD: "#915523"}
 COLORS = ("#176852", "#9A4038", "#B68832", "#CED4DB")
 
 
@@ -173,13 +176,13 @@ def summarize(scores: list[Row], diagnostic_run: bool) -> tuple[list[Row], list[
         if phase == "primary" and not diagnostic_run:
             indices = bootstrap_indices([_listener_key(row) for row in full])
         for method in METHODS:
-            k = None if method == KCDC else phase_k
+            k = phase_k if method == FULL_REJ else None
             rows = by_method[phase, method, k]
             block_rows = _block_listener_rows(rows) if phase == "blocks" else []
             by_listener.extend(block_rows)
             summary.append(_summary_row(rows, block_rows, indices))
-        for method, k in ((NO_JACOBIAN, phase_k), (KCDC, None)):
-            paired.append(_paired_rows(full, by_method[phase, method, k], indices))
+            if method != FULL_REJ:
+                paired.append(_paired_rows(full, rows, indices))
     return summary, by_listener, paired
 
 
@@ -205,30 +208,22 @@ def plot_primary(scores: list[Row], output: Path) -> None:
             for method in METHODS}
     if not rows[FULL_REJ]:
         return
-    figure = _new_figure((10., max(4., .27 * len(rows[FULL_REJ]) + 2.)))
+    figure = _new_figure((13., max(4., .27 * len(rows[FULL_REJ]) + 2.)))
     figure.suptitle("Direction score gaps by listener")
-    rej_axis, kcdc_axis = figure.subplots(1, 2, sharey=True)
+    axes = figure.subplots(1, len(METHODS), sharey=True)
     labels = [f"{row['group']} / {row['listener_id']}" for row in rows[FULL_REJ]]
-    for index, (full, ablation) in enumerate(zip(rows[FULL_REJ], rows[NO_JACOBIAN])):
-        if full["delta"] is not None and ablation["delta"] is not None:
-            rej_axis.plot([full["delta"], ablation["delta"]], [index, index],
-                          color="#A7ADB4", zorder=1)
-    for method, axis, marker, color in (
-        (FULL_REJ, rej_axis, "o", "#176852"),
-        (NO_JACOBIAN, rej_axis, "s", "#82572F"),
-        (KCDC, kcdc_axis, "o", "#32618D"),
-    ):
+    for method, axis in zip(METHODS, axes, strict=True):
         valid = [(i, row["delta"]) for i, row in enumerate(rows[method]) if row["delta"] is not None]
-        axis.scatter([delta for _, delta in valid], [i for i, _ in valid], marker=marker,
-                     facecolors="none", edgecolors=color, zorder=2,
+        axis.scatter([delta for _, delta in valid], [i for i, _ in valid], marker="o",
+                     facecolors="none", edgecolors=METHOD_COLORS[method], zorder=2,
                      label=f"{method} ({len(labels) - len(valid)} unscorable)")
-    for axis in (rej_axis, kcdc_axis):
         axis.axvline(0., color="#555555", linestyle="--", linewidth=.9, zorder=0)
         axis.legend(loc="lower center", bbox_to_anchor=(.5, 1.), fontsize=8, frameon=False)
         axis.set_ylim(len(labels) - .4, -.6)
-    rej_axis.set_yticks(np.arange(len(labels)), labels)
-    rej_axis.set_xlabel(f"REJ score gap (nats, k={scoring.PRIMARY_K})")
-    kcdc_axis.set_xlabel("KCDC embedding norm variance gap")
+        # Small KCDC gaps need room for the sign and four decimal places.
+        axis.locator_params(axis="x", nbins=PRIMARY_GAP_TICK_INTERVALS)
+        axis.set_xlabel(rows[method][0]["score_units"])
+    axes[0].set_yticks(np.arange(len(labels)), labels)
     figure.savefig(output / "primary_direction.pdf")
 
 
@@ -236,7 +231,7 @@ def plot_blocks(by_listener: list[Row], output: Path) -> None:
     if not by_listener:
         return
     figure = _new_figure((11., 4.8))
-    axes = figure.subplots(1, 3, sharey=True, sharex=True)
+    axes = figure.subplots(1, len(METHODS), sharey=True, sharex=True)
     for axis, method in zip(axes, METHODS):
         rows = [row for row in by_listener if row["method"] == method]
         labels = [f"{row['listener_id']} (n={row['block_pairs']})" for row in rows]
@@ -266,9 +261,9 @@ def plot_error_rates(errors: list[Row], output: Path) -> None:
         if not rows:
             continue
         rates = [rows[method]["error_rate"] for method in METHODS]
-        figure = _new_figure((6.4, 4.2))
+        figure = _new_figure((8.1, 4.3))
         axis = figure.subplots()
-        bars = axis.bar(METHODS, rates, width=.58, color=["#176852", "#82572F", "#32618D"])
+        bars = axis.bar(METHODS, rates, width=.58, color=[METHOD_COLORS[m] for m in METHODS])
         axis.bar_label(bars, labels=[f"{rate:.2%}" for rate in rates], padding=4)
         axis.set_title(f"{title} (REJ k={rows[FULL_REJ]['k']})")
         axis.set_ylabel(ylabel)

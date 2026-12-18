@@ -1,4 +1,4 @@
-"""Fit REJ mechanisms and KCDC embeddings using training trials only."""
+"""Fit mechanisms and kernel baselines using training trials only."""
 
 from __future__ import annotations
 
@@ -6,18 +6,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve
-from scipy.spatial.distance import cdist, pdist
+from scipy.spatial.distance import pdist
 
 from Ablation_Study.syn_s2_common import Row, positive_median
+from real_data_baselines import huang, kcdc
 
 from .data import N_FOLDS, FloatArray, IntArray, Listener, TrialFile
 from .geometry import MeanResult, distance, frechet_means
 
 BANDWIDTH_MULTIPLIERS = (1/8, 1/4, 1/2, 1., 2., 4.)
 BANDWIDTH_TIE_TOL = 1e-12
-KCDC_ETA = 1e-3
-KCDC_NEGATIVE_TOL = 1e-12
 NODES = ("X_0", "Y|X", "Y_0", "X|Y")
 
 
@@ -207,23 +205,17 @@ def fit_rej(sample: TrainingSample, diagnostics: list[Row]) -> dict[str, MeanRes
     }
 
 
-def gaussian_kernel(left: FloatArray, right: FloatArray, sigma: float) -> FloatArray:
-    return np.exp(-cdist(left, right, metric="sqeuclidean") / (2 * sigma**2))
-
-
 @dataclass(frozen=True)
 class KCDCModel:
     inputs: FloatArray
     child_gram: FloatArray
-    factor: tuple[FloatArray, bool]
+    factor: kcdc.Factor
     sigma: float
 
     def norms(self, queries: FloatArray) -> FloatArray:
-        kernel_values = gaussian_kernel(self.inputs, queries, self.sigma)
-        coefficients = cho_solve(self.factor, kernel_values)
-        squared = np.sum(coefficients * (self.child_gram @ coefficients), axis=0)
-        return np.sqrt(np.where(np.isfinite(squared) & (squared >= -KCDC_NEGATIVE_TOL),
-                                np.maximum(squared, 0.), np.nan))
+        kernel_values = kcdc.gaussian_kernel(self.inputs, queries, self.sigma)
+        weights = kcdc.coefficients(self.factor, kernel_values)
+        return kcdc.embedding_norms(weights, self.child_gram)
 
 
 def fit_kcdc(
@@ -234,15 +226,14 @@ def fit_kcdc(
     except ValueError as error:
         diagnostics.append(diagnostic(sample, "KCDC", "kcdc_fit", reason=str(error)))
         return str(error), str(error)
-    x_gram = gaussian_kernel(sample.x, sample.x, sigma)
-    y_gram = gaussian_kernel(sample.y, sample.y, sigma)
+    x_gram = kcdc.gaussian_kernel(sample.x, sample.x, sigma)
+    y_gram = kcdc.gaussian_kernel(sample.y, sample.y, sigma)
     fits = []
     for node, inputs, parent_gram, child_gram in (
         (NODES[1], sample.x, x_gram, y_gram), (NODES[3], sample.y, y_gram, x_gram),
     ):
         try:
-            system = parent_gram + len(inputs) * KCDC_ETA * np.eye(len(inputs))
-            factor = cho_factor(system, lower=True)
+            factor = kcdc.parent_factor(parent_gram)
             fits.append(KCDCModel(inputs, child_gram, factor, sigma))
             failure = None
         except (ValueError, np.linalg.LinAlgError) as error:
@@ -250,3 +241,36 @@ def fit_kcdc(
             fits.append(failure)
         diagnostics.append(diagnostic(sample, node, "kcdc_fit", bandwidth=sigma, reason=failure))
     return fits[0], fits[1]
+
+
+class HuangPair:
+    """Fit the four local models once, with one three-coordinate block per direction vector."""
+
+    def __init__(self, sample: TrainingSample) -> None:
+        self.x = huang.GaussianKernel(sample.x)
+        self.y = huang.GaussianKernel(sample.y)
+        x_tt = huang.center_training(self.x.tt)
+        y_tt = huang.center_training(self.y.tt)
+        self.x_root = huang.LikelihoodFit(x_tt, None)
+        self.y_given_x = huang.LikelihoodFit(y_tt, x_tt)
+        self.y_root = huang.LikelihoodFit(y_tt, None)
+        self.x_given_y = huang.LikelihoodFit(x_tt, y_tt)
+
+    def losses(self, record: TrialFile) -> tuple[float, float, float, float]:
+        x_tv, x_vv = huang.center_validation(self.x.block(record.x).gram)
+        y_tv, y_vv = huang.center_validation(self.y.block(record.y).gram)
+        return (
+            self.x_root.loss(x_tv, x_vv, None),
+            self.y_given_x.loss(y_tv, y_vv, x_tv),
+            self.y_root.loss(y_tv, y_vv, None),
+            self.x_given_y.loss(x_tv, x_vv, y_tv),
+        )
+
+
+def fit_huang(sample: TrainingSample, diagnostics: list[Row]) -> HuangPair | str:
+    try:
+        return HuangPair(sample)
+    except (ValueError, np.linalg.LinAlgError) as error:
+        reason = f"{huang.CV_LIKELIHOOD} training failed: {error}"
+        diagnostics.append(diagnostic(sample, "X,Y", "huang_fit_failure", reason=reason))
+        return reason

@@ -1,4 +1,4 @@
-"""Score frozen Light Tunnel parent edits independently by experimental condition."""
+"""Compare Full REJ, KCDC (parent-set adaptation) and Huang's CV likelihood in the light tunnel."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from typing import NamedTuple
 from threadpoolctl import threadpool_limits
 
 from Ablation_Study.syn_s2_common import Row, write_csv, write_json
+from real_data_baselines import huang, kcdc
 
 from . import data, reporting, scoring
 
@@ -93,9 +94,15 @@ def _configuration(args: argparse.Namespace, files: dict[str, Path], output_dir:
             entropy_radius_convention="1D Kozachenko–Leonenko radius, retain exact ties",
             mean_log_jacobian=0., edge_penalty=reporting.PENALTY, tie_tolerance=reporting.REJ_TOL,
         ),
+        kcdc=dict(method=scoring.KCDC_PARENT, eta=kcdc.ETA, score_tie_tolerance=kcdc.SCORE_TOL,
+                  negative_squared_norm_tolerance=kcdc.NEGATIVE_TOL,
+                  kernel="uncentered Gaussian per node, product over parents",
+                  width="positive median distance on outer training rows per node",
+                  score="mean of held-out norm variances across folds", variance_ddof=0,
+                  empty_parent_score=0., smaller_is_better=True),
         cv_likelihood=dict(
-            width_factor=scoring.CV_LIKELIHOOD_WIDTH_FACTOR, alpha=scoring.ALPHA, gamma=scoring.GAMMA,
-            center_on="outer training rows", relative_tie_tolerance=reporting.CV_LIKELIHOOD_REL_TOL,
+            method=huang.CV_LIKELIHOOD, width_factor=huang.WIDTH_FACTOR, alpha=huang.ALPHA, gamma=huang.GAMMA,
+            center_on="outer training rows", relative_tie_tolerance=huang.REL_TOL,
         ),
         methods=reporting.METHODS,
     )

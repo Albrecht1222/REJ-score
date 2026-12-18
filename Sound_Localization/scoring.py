@@ -6,15 +6,22 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from Ablation_Study.syn_s2_common import Config, Row, knn_entropy, log_jacobian
+from real_data_baselines import huang, kcdc
 
 from .data import FloatArray, TrialFile
 from .geometry import BASE, CUT_MARGIN, RESIDUAL_NORM_TOL, MeanResult, distance, transported_residuals
-from .models import KCDCModel, KernelFit, NODES, TrainingSample, diagnostic
+from .models import HuangPair, KCDCModel, KernelFit, NODES, TrainingSample, diagnostic
 
-FULL_REJ, NO_JACOBIAN, KCDC = METHODS = ("Full REJ", "No Jacobian", "KCDC")
+FULL_REJ = "Full REJ"
+KCDC = "KCDC"
+METHODS = (FULL_REJ, KCDC, huang.CV_LIKELIHOOD)
+SCORE_UNITS = {
+    FULL_REJ: "nats",
+    KCDC: "embedding norm variance",
+    huang.CV_LIKELIHOOD: "held-out negative log likelihood",
+}
 DIRECTIONS = ("forward", "reverse", "tie", "unscorable")
 REJ_TOL = 1e-8
-KCDC_TOL = 1e-12
 PRIMARY_K = 2
 BLOCK_K = 32
 JACOBIAN_SMALL_ANGLE = 1e-4
@@ -32,11 +39,14 @@ def classification(delta: float | None, tolerance: float) -> str:
 
 
 def unit_fields(record: TrialFile, unit_id: str, sample: TrainingSample) -> Row:
+    q1, median, q3 = np.quantile(distance(record.x, record.y), [.25, .5, .75])
     return dict(
         phase=record.phase, unit_id=unit_id, group=record.group, listener_id=record.listener_id,
         pair_id=unit_id if record.phase == "blocks" else None,
         training_source=sample.source, scoring_file=record.path,
         training_rows=len(sample.x), scoring_rows=len(record.x),
+        localization_error_q1_rad=float(q1), localization_error_median_rad=float(median),
+        localization_error_q3_rad=float(q3),
     )
 
 
@@ -138,32 +148,28 @@ def direction_row(
     forward: float | None, reverse: float | None, reasons: list[str],
 ) -> Row:
     delta = reverse - forward if forward is not None and reverse is not None else None
-    direction = classification(delta, KCDC_TOL if method == KCDC else REJ_TOL)
+    if method == huang.CV_LIKELIHOOD:
+        tolerance = huang.tolerance(forward, reverse) if delta is not None else None
+    else:
+        tolerance = kcdc.SCORE_TOL if method == KCDC else REJ_TOL
+    direction = "unscorable" if tolerance is None else classification(delta, tolerance)
     return dict(
         **fields, method=method, k=k,
-        score_units="embedding norm variance" if method == KCDC else "nats",
+        score_units=SCORE_UNITS[method], tolerance=tolerance,
         score_forward=forward, score_reverse=reverse, delta=delta, direction=direction,
         strict_correct=int(direction == "forward"), failure_reason="; ".join(dict.fromkeys(reasons)) or None,
     )
 
 
-def _rej_directions(fields: Row, locals_at_k: list[Row], k: int) -> list[Row]:
-    rows = []
-    reasons = [f"{row['node']}: {row['failure_reason']}" for row in locals_at_k if row["failure_reason"]]
-    for method in (FULL_REJ, NO_JACOBIAN):
-        local_scores = []
-        for row in locals_at_k:
-            h = row["entropy"]
-            j = row["mean_log_jacobian"]
-            value = None
-            if h is not None:
-                value = float(h) if method == NO_JACOBIAN else float(h) - float(j)
-            local_scores.append(value)
-        a, b, c, d = local_scores
-        forward = a + b if a is not None and b is not None else None
-        reverse = c + d if c is not None and d is not None else None
-        rows.append(direction_row(fields, method, k, forward, reverse, reasons))
-    return rows
+def _rej_direction(fields: Row, local: list[Row], k: int) -> Row:
+    reasons = [f"{row['node']}: {row['failure_reason']}" for row in local if row["failure_reason"]]
+    x_root, conditional_y, y_root, conditional_x = (
+        None if row["entropy"] is None else row["entropy"] - row["mean_log_jacobian"]
+        for row in local
+    )
+    forward = None if x_root is None or conditional_y is None else x_root + conditional_y
+    reverse = None if y_root is None or conditional_x is None else y_root + conditional_x
+    return direction_row(fields, FULL_REJ, k, forward, reverse, reasons)
 
 
 def _kcdc_direction(
@@ -203,16 +209,12 @@ def _kcdc_direction(
     return direction_row(fields, KCDC, None, scores[0], scores[1], reasons)
 
 
-def score_unit(
-    record: TrialFile, unit_id: str, sample: TrainingSample, rej: dict[str, MeanResult | KernelFit],
-    kcdc: tuple[KCDCModel | str, KCDCModel | str], diagnostics: list[Row],
+def score_rej(
+    record: TrialFile, fields: Row, sample: TrainingSample,
+    rej: dict[str, MeanResult | KernelFit], diagnostics: list[Row],
     k_values: tuple[int, ...],
 ) -> tuple[list[Row], list[Row]]:
-    fields = unit_fields(record, unit_id, sample)
-    q1, median, q3 = np.quantile(distance(record.x, record.y), [.25, .5, .75])
-    fields.update(localization_error_q1_rad=float(q1), localization_error_median_rad=float(median),
-                  localization_error_q3_rad=float(q3))
-    directions = [_kcdc_direction(fields, record, sample, kcdc, diagnostics)]
+    directions = []
     components = []
     for node, inputs, observed in zip(
         NODES, (record.x, record.x, record.y, record.y), (record.x, record.y, record.y, record.x)
@@ -220,5 +222,40 @@ def score_unit(
         components.extend(_local_components(fields, record, sample, node, rej[node], inputs,
                                             observed, k_values, diagnostics))
     for k in k_values:
-        directions.extend(_rej_directions(fields, [row for row in components if row["k"] == k], k))
+        directions.append(_rej_direction(fields, [row for row in components if row["k"] == k], k))
+    return directions, components
+
+
+def score_unit(
+    record: TrialFile, unit_id: str, sample: TrainingSample, rej: dict[str, MeanResult | KernelFit],
+    embeddings: tuple[KCDCModel | str, KCDCModel | str], cv: HuangPair | str, diagnostics: list[Row],
+    k: int,
+) -> tuple[list[Row], list[Row]]:
+    fields = unit_fields(record, unit_id, sample)
+    directions, components = score_rej(record, fields, sample, rej, diagnostics, (k,))
+    directions.append(_kcdc_direction(fields, record, sample, embeddings, diagnostics))
+
+    cv_fields = dict(x_root=None, y_given_x=None, y_root=None, x_given_y=None,
+                     width_x=None, width_y=None, degenerate_blocks=None)
+    for row in directions:
+        row.update(cv_fields)
+    forward = reverse = None
+    reasons = []
+    if isinstance(cv, str):
+        reasons.append(cv)
+    else:
+        cv_fields.update(width_x=cv.x.width, width_y=cv.y.width,
+                         degenerate_blocks=",".join(name for name, block in (("X", cv.x), ("Y", cv.y))
+                                                    if block.width is None))
+        try:
+            x_root, y_given_x, y_root, x_given_y = cv.losses(record)
+            cv_fields.update(x_root=x_root, y_given_x=y_given_x, y_root=y_root, x_given_y=x_given_y)
+            forward = x_root + y_given_x
+            reverse = y_root + x_given_y
+        except (ValueError, np.linalg.LinAlgError) as error:
+            reasons.append(f"{huang.CV_LIKELIHOOD} evaluation failed: {error}")
+            diagnostics.append(diagnostic(sample, "X,Y", "huang_score_failure", unit_id=unit_id,
+                                          path=record.path, reason=reasons[0]))
+    directions.append(direction_row({**fields, **cv_fields}, huang.CV_LIKELIHOOD, None,
+                                    forward, reverse, reasons))
     return directions, components

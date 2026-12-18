@@ -1,4 +1,4 @@
-"""Compare Full REJ, No Jacobian and KCDC on virtual sound localization data."""
+"""Compare Full REJ, KCDC and Huang's CV likelihood on virtual sound localization data."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from Ablation_Study.syn_s2_common import Row, write_csv, write_json
+from real_data_baselines import huang, kcdc
 
 from . import data, geometry, models, reporting, scoring
 from .data import ROOT, BlockPair, Dataset
@@ -56,7 +57,7 @@ def _configuration(
     block_workers: int,
 ) -> dict[str, object]:
     return dict(
-        experiment="real_sound_localization",
+        experiment="real_sound_localization", methods=scoring.METHODS,
         command=list(sys.orig_argv), analysis=args.analysis, diagnostic=args.diagnostic,
         workers=args.workers, block_workers=block_workers,
         scoring_units=dict(primary=primary_ids, blocks=block_ids),
@@ -79,29 +80,33 @@ def _configuration(
                  jacobian_small_angle=scoring.JACOBIAN_SMALL_ANGLE, base=geometry.BASE.tolist(),
                  basis=[[1., 0.], [0., 1.], [0., 0.]],
                  entropy_knn_convention="radius", primary_k=scoring.PRIMARY_K, block_k=scoring.BLOCK_K,
-                 full_jacobian_weight=1, ablation_jacobian_weight=0, common_edge_penalty="omitted",
+                 full_jacobian_weight=1, common_edge_penalty="omitted",
                  score_tie_tolerance=scoring.REJ_TOL),
-        kcdc=dict(kernel="Gaussian chordal", eta=models.KCDC_ETA,
-                  negative_squared_norm_tolerance=models.KCDC_NEGATIVE_TOL,
-                  score_tie_tolerance=scoring.KCDC_TOL, variance_ddof=0),
+        cv_likelihood=dict(method=huang.CV_LIKELIHOOD, width_factor=huang.WIDTH_FACTOR,
+                           alpha=huang.ALPHA, gamma=huang.GAMMA, block_dimension=3,
+                           center_on="training trials", relative_tie_tolerance=huang.REL_TOL),
+        kcdc=dict(method=scoring.KCDC, kernel="Gaussian chordal", eta=kcdc.ETA,
+                  negative_squared_norm_tolerance=kcdc.NEGATIVE_TOL,
+                  score_tie_tolerance=kcdc.SCORE_TOL, variance_ddof=0),
     )
 
 
 def _fit(sample: TrainingSample, diagnostics: list[Row]) -> tuple[
     dict[str, geometry.MeanResult | models.KernelFit],
     tuple[models.KCDCModel | str, models.KCDCModel | str],
+    models.HuangPair | str,
 ]:
-    kcdc = models.fit_kcdc(sample, diagnostics)
+    embeddings = models.fit_kcdc(sample, diagnostics)
     rej = models.fit_rej(sample, diagnostics)
-    return rej, kcdc
+    return rej, embeddings, models.fit_huang(sample, diagnostics)
 
 
 def _score_block_pair(pair: BlockPair, *, block_k: int) -> tuple[list[Row], list[Row], list[Row]]:
     diagnostics: list[Row] = []
     sample = models.training_sample((pair.fit,))
-    rej, kcdc = _fit(sample, diagnostics)
+    rej, embeddings, cv = _fit(sample, diagnostics)
     scores, components = scoring.score_unit(
-        pair.score, pair.pair_id, sample, rej, kcdc, diagnostics, (block_k,),
+        pair.score, pair.pair_id, sample, rej, embeddings, cv, diagnostics, block_k,
     )
     return scores, components, diagnostics
 
@@ -160,9 +165,10 @@ def _write_results(args: argparse.Namespace, output: Path) -> None:
     if primary:
         print("Primary: fitting on 12 development listeners", flush=True)
         sample = models.training_sample(dataset.development, dataset.inner_folds)
-        rej, kcdc = _fit(sample, diagnostics)
+        rej, embeddings, cv = _fit(sample, diagnostics)
         for record, unit_id in zip(primary, primary_ids):
-            scores, local = scoring.score_unit(record, unit_id, sample, rej, kcdc, diagnostics, (scoring.PRIMARY_K,))
+            scores, local = scoring.score_unit(record, unit_id, sample, rej, embeddings, cv, diagnostics,
+                                               scoring.PRIMARY_K)
             directions.extend(scores)
             components.extend(local)
         print(f"Primary: scored {len(primary)} held-out listener(s)", flush=True)
@@ -177,7 +183,7 @@ def _write_results(args: argparse.Namespace, output: Path) -> None:
 
     scope = (("primary", primary_ids, scoring.PRIMARY_K), ("blocks", block_ids, scoring.BLOCK_K))
     direction_keys = {
-        (phase, unit, method, None if method == scoring.KCDC else k)
+        (phase, unit, method, k if method == scoring.FULL_REJ else None)
         for phase, units, k in scope for unit in units for method in scoring.METHODS
     }
     local_keys = {(phase, unit, node, k) for phase, units, k in scope for unit in units for node in models.NODES}

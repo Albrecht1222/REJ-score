@@ -26,6 +26,7 @@ Here $U_j$ collects the values of the parents $\mathbf{PA}_j$, $h(R_j)$ is the d
 | [`Ablation_Study/`](Ablation_Study/) | Three simulation entry points and [shared code](Ablation_Study/syn_s2_common.py) for sampling, cross-fitting, scoring and checkpoints |
 | [`Sound_Localization/`](Sound_Localization/) | [Input manifest](Sound_Localization/input_manifest.csv), [spherical geometry](Sound_Localization/geometry.py), [fitted models](Sound_Localization/models.py), [direction scores](Sound_Localization/scoring.py) and plots |
 | [`lt_malus_v1/`](lt_malus_v1/) | [Sensor calibration and parent sets](lt_malus_v1/data.py), [local scores](lt_malus_v1/scoring.py) and comparisons by light-source condition |
+| [`real_data_baselines/`](real_data_baselines/) | Shared [KCDC kernels and embedding norms](real_data_baselines/kcdc.py) and [Huang's CV likelihood](real_data_baselines/huang.py) |
 | [`requirements.txt`](requirements.txt) | Pinned direct dependencies for CPU runs |
 
 ## Installation
@@ -158,6 +159,16 @@ Values above $10^{-8}$ favor $X\to Y$, values below $-10^{-8}$ favor $Y\to X$, a
 
 Download the data for the application you want to run. The repository excludes raw data and generated results. Keep the original CSV contents and row order.
 
+Both applications compare three scores on the same training and evaluation samples. Each method favors the lower score. For two scores $S_1$ and $S_2$, a difference of at most $\tau$ in absolute value counts as a tie.
+
+| Method | Tolerance $\tau$ |
+| --- | --- |
+| Full REJ | $10^{-8}$ nats |
+| KCDC and KCDC (parent-set adaptation) | $10^{-12}$ in variance units |
+| Huang's CV likelihood | $10^{-10}\max(1,\lvert S_1\rvert,\lvert S_2\rvert)$ |
+
+[Huang's CV likelihood](https://pmc.ncbi.nlm.nih.gov/articles/PMC6123020/) scores a local model by its held-out negative log-likelihood. The [implementation](real_data_baselines/huang.py) treats each node as one feature block, computes Gaussian kernel widths and centering statistics on the training sample, and uses a width factor of 6, $\alpha=0.1$ and $\gamma=0.001$. Both KCDC implementations use [regularized conditional mean embeddings](real_data_baselines/kcdc.py) with $\eta=10^{-3}$.
+
 ### Virtual Sound Localization
 
 [Sound localization entry point](Sound_Localization/real_sound_localization.py) · Section 4.3 · Supplement S5.4 · Table 1, Panel A
@@ -166,9 +177,13 @@ Download the data for the application you want to run. The repository excludes r
 2. Copy the four group directories from inside `Data/` directly into `dataset/sound_localization/`. Preserve spaces, capitalization and leading zeros in listener IDs. For example, the first file in the [input manifest](Sound_Localization/input_manifest.csv) should be at `dataset/sound_localization/Active Listening/0001/IE_0001_Evaluation_19-12-2016_15-40-01.csv`.
 3. Leave the manifest in `Sound_Localization/`. The [loader](Sound_Localization/data.py) checks the row counts and SHA-256 digests of **all 116 files** before selecting an analysis. Extra files are ignored. If a digest differs, restore the original CSV from the archive. Even changing line endings changes the digest.
 
-The reference direction runs from the target direction $X$ to the listener's response $Y$, both on $S^2$. Full REJ, No Jacobian and Kernel Conditional Deviance for Causal Inference (KCDC) use the same fitting and evaluation trials. KCDC favors the direction with smaller variance in the norms of the estimated conditional mean embeddings.
+The reference direction is $X\to Y$, from the target direction to the listener's response. Both variables are unit vectors on $S^2$. The [direction scores](Sound_Localization/scoring.py) compare the two orientations as follows.
 
-| Analysis | Fitting and evaluation | Entropy order |
+- **Full REJ** adds the root and conditional scores for each orientation. The edge penalties cancel.
+- **Kernel Conditional Deviance for Causal Inference (KCDC)** computes the variance of conditional mean embedding norms across the held-out inputs. The two directions share a Gaussian kernel width estimated from the pooled training vectors.
+- **Huang's CV likelihood** uses one three-coordinate block for each direction vector. With $\ell$ denoting the local loss, the forward score is $S_F=\ell(X\mid\varnothing)+\ell(Y\mid X)$ and the reverse score is $S_R=\ell(Y\mid\varnothing)+\ell(X\mid Y)$.
+
+| Analysis | Fitting and evaluation | Full REJ entropy order |
 | --- | --- | ---: |
 | `primary` | Fit on 12 listeners and make one decision for each of 24 other listeners. The first evaluation file for each listener contributes 36 trials with `HRTF Index = 6`, three per target region. | $k=2$ |
 | `blocks` | Fit on one training block and evaluate on the next for the same listener and day. Of 80 files, 78 form 26 complete three-block days, giving 52 pairs from nine listeners. | $k=32$ |
@@ -192,7 +207,9 @@ For a short diagnostic run, score the first listener and the first block pair in
 python -m Sound_Localization.real_sound_localization --analysis all --diagnostic --details --output-dir outputs/sound-check
 ```
 
-An error is any outcome other than a strict preference for $X\to Y$, including ties and unscorable cases. The reverse score must exceed the forward score by more than $10^{-8}$ nats for REJ or $10^{-12}$ in variance units for KCDC to select $X\to Y$. The primary analysis weights the 24 listeners equally. For training blocks, `error_count` counts all pairs without a strict forward decision, whereas `error_rate` averages nine within-listener error rates. Listeners contribute different numbers of pairs, so dividing `error_count` by 52 can give a different value.
+A decision is correct only when $S_R-S_F>\tau$. Reverse decisions, ties and unscorable cases all count as errors. The primary analysis weights the 24 held-out listeners equally. In the block analysis, `error_count` counts errors across 52 pairs, while `error_rate` averages the nine listeners' individual error rates. Eight listeners contribute six pairs each and one contributes four.
+
+Only Full REJ uses the neighbor order `k`. The other methods leave that field blank. With `--details`, `direction_scores.csv` reports both scores, their difference, the tolerance and the decision. For Huang's CV likelihood, it also reports the four local losses and the two kernel widths.
 
 | Argument | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -216,7 +233,27 @@ Download the ZIP file under **Download** on the [Causal Chambers `lt_malus_v1` d
 
 In the reference graph (Figure 3), each $M_i$ has parent $A_i$, and $V$ has both motor settings as parents. Per condition, two edits add the other motor to an angle sensor and four edits remove one true parent. This gives 24 additions and 48 deletions per method.
 
-Full REJ and No penalty differ only in the edge penalty $1/\sqrt{1000}$ because the log-Jacobian vanishes on $S^1$ and $\mathbb{R}$ wherever the residual map is defined. Both use $k=10$. The cross-validated likelihood score (CV likelihood) represents each angle by $(\cos\theta,\sin\theta)$ and uses a kernel width factor of 6, $\alpha=0.1$ and $\gamma=0.001$. All methods use five consecutive outer folds in CSV order.
+All three methods use five consecutive outer folds in CSV order. For each response, compare the reference parent set $P_{\ast}$ with the edited set $P_e$.
+
+- **Full REJ** uses $k=10$ and a penalty of $1/\sqrt{1000}$ per parent. The log-Jacobian vanishes on $S^1$ and $\mathbb{R}$ wherever the residual map is defined.
+- **KCDC (parent-set adaptation)** ranks the candidate parent sets by the variability of conditional mean embedding norms, as described below.
+- **Huang's CV likelihood** represents each angle by the block $(\cos\theta,\sin\theta)$ and light intensity by a scalar. For two parents, it multiplies the parent kernels before centering.
+
+#### KCDC (parent-set adaptation)
+
+Building on the ideas for multivariable extensions in [Section 5 of Mitrovic, Sejdinovic and Teh (2018)](https://proceedings.neurips.cc/paper_files/paper/2018/file/73fed7fd472e502d8908794430511f4d-Paper.pdf#page=8), we extend KCDC to compare candidate parent sets in the light tunnel WPA and CPD tasks. We hold the response $Y$ fixed and vary the parent set $P$.
+
+For each fold $f$, we fit the conditional mean embedding on the training rows and evaluate its norm $q_{fi}(P)$ at each held-out parent value $x_{i,P}$ in the validation fold $V_f$. The [parent-set score](lt_malus_v1/scoring.py) averages the five within-fold variances.
+
+$$
+q_{fi}(P)=\left\|\widehat{\mu}^{(-f)}_{Y\mid X_P=x_{i,P}}\right\|_{\mathcal H_Y},\qquad S(P)=\frac{1}{5}\sum_{f=1}^5\operatorname{Var}_{i\in V_f}\!\left(q_{fi}(P)\right).
+$$
+
+Each variance uses the divisor $\lvert V_f\rvert$. The method uses an uncentered Gaussian kernel for each node, with width equal to the median positive distance between training observations. Angles use the same two-coordinate representation as in Huang's CV likelihood. A two-parent set uses the product of the two motor kernels.
+
+For the empty parent set, every input has the same unconditional embedding, so $S(\varnothing)=0$. Removing the only parent of an angle sensor therefore yields a score no larger than the reference score. Deleting a parent of the light sensor instead compares two nonempty sets.
+
+#### Running the light tunnel experiment
 
 Run all 12 conditions to obtain the four rows of Table 1, Panel B.
 
@@ -273,25 +310,25 @@ Each count is out of 100. The S3 row reports reverse preferences in the reversib
 
 **Figure 3.** The manuscript draws the light tunnel reference graph directly in LaTeX. The [parent sets used by the scoring code](lt_malus_v1/data.py) specify the same four edges.
 
-### Table 1 · Error rates (%)
+### Table 1 · Real-data reference error rates (%)
 
 **Panel A. Virtual sound localization.** Use `denominator` for the number of decisions and multiply `error_rate` by 100. The second row gives each listener equal weight.
 
-| Phase | Decisions | Full REJ | No Jacobian | KCDC |
+| Phase | Decisions | Full REJ | KCDC | Huang's CV likelihood |
 | --- | ---: | ---: | ---: | ---: |
-| Held-out listeners (`primary`) | 24 | 8.33 | 8.33 | 100.00 |
-| Successive training blocks (`blocks`) | 52 | 7.41 | 5.56 | 88.89 |
+| Held-out listeners (`primary`) | 24 | 8.33 | 100.00 | 62.50 |
+| Successive training blocks (`blocks`) | 52 | 7.41 | 88.89 | 83.33 |
 
 **Panel B. Causal Chambers light tunnel.** Use `n` for the number of comparisons and multiply `mean_error_rate` by 100. The last two rows partition the 48 deletions by response.
 
-| Task | Comparisons | Full REJ | No penalty | CV likelihood |
+| Task | Comparisons | Full REJ | KCDC (parent-set adaptation) | Huang's CV likelihood |
 | --- | ---: | ---: | ---: | ---: |
 | Wrong parent addition (`WPA`) | 24 | 0.00 | 0.00 | 0.00 |
-| Correct parent deletion (`CPD`) | 48 | 0.00 | 0.00 | 4.17 |
-| Angle sensors (`CPD_angle`) | 24 | 0.00 | 0.00 | 0.00 |
-| Transmitted light intensity (`CPD_light`) | 24 | 0.00 | 0.00 | 8.33 |
+| Correct parent deletion (`CPD`) | 48 | 0.00 | 100.00 | 4.17 |
+| Angle sensors (`CPD_angle`) | 24 | 0.00 | 100.00 | 0.00 |
+| Transmitted light intensity (`CPD_light`) | 24 | 0.00 | 100.00 | 8.33 |
 
-Panel B averages error rates equally across 12 conditions. Ties and unscorable edits stay in the denominator. An edit counts as an error only if its score falls below the reference by more than the tolerance. For REJ the tolerance is $10^{-8}$ nats. For CV likelihood it is $10^{-10}$ times the largest of 1 and the absolute values of the two scores.
+Panel B weights the 12 conditions equally. An edit counts as an error if $S(P_e)-S(P_{\ast}) < -\tau$. Ties and unscorable edits remain in the denominator. Alongside `error` and `mean_error_rate`, the compact summary reports `correct`, `tie`, `unscorable`, `mean_correct_rate` and `mean_coverage`. With `--details`, `parent_edits.csv` gives the individual comparisons and `local_fold_scores.csv` records the fold scores, including the `analytic_empty` flag for KCDC (parent-set adaptation).
 
 The compact runs also generate `primary_error_rate.pdf` and `block_error_rate.pdf` for Panel A and `error_rate.pdf` for Panel B. These are additional visualizations of the values in Table 1.
 
